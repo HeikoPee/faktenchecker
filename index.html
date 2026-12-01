@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Live-Faktencheck</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 16px 0 8px; }
+  button { font-size: 18px; padding: 14px 18px; border-radius: 12px; border: 0; background: #2563eb; color: #fff; width: 100%; margin: 8px 0; }
+  button.stop { background: #dc2626; }
+  input, select { font-size: 16px; width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; box-sizing: border-box; margin: 4px 0 8px; }
+  #status { font-size: 14px; opacity: .7; margin: 4px 0; }
+  #live { font-size: 15px; opacity: .8; min-height: 40px; border-left: 3px solid #444; padding-left: 8px; margin: 8px 0; }
+  .card { border-radius: 12px; padding: 12px; margin: 8px 0; font-size: 16px; line-height: 1.4; }
+  .falsch { background: #7f1d1d; }
+  .unsicher { background: #78350f; }
+  .small { font-size: 13px; opacity: .6; }
+  details { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Live-Faktencheck</h1>
+<details id="settings">
+  <summary>Einstellungen</summary>
+  <label>OpenRouter API-Key</label>
+  <input id="key" type="password" placeholder="sk-or-v1-..." autocomplete="off">
+  <label>Modell (OpenRouter-ID)</label>
+  <input id="model" list="models" value="anthropic/claude-haiku-4.5">
+  <datalist id="models">
+    <option value="anthropic/claude-haiku-4.5">
+    <option value="anthropic/claude-sonnet-4.5">
+    <option value="google/gemini-2.5-flash">
+    <option value="openai/gpt-4o-mini">
+  </datalist>
+  <label><input id="web" type="checkbox" checked style="width:auto"> Websuche aktivieren (:online, kostet extra)</label>
+  <label>Sprache</label>
+  <select id="lang"><option value="de-DE">Deutsch</option><option value="en-US">English</option></select>
+  <p class="small">Der Key bleibt nur auf diesem Gerät (localStorage) und geht ausschließlich an openrouter.ai. Modell-IDs findest du auf openrouter.ai/models.</p>
+</details>
+<button id="btn">▶ Mithören starten</button>
+<div id="status">Bereit</div>
+<div id="live"></div>
+<div id="out"></div>
+<p class="small">Hinweise erscheinen nur bei vermutlich falschen oder zweifelhaften Fakten. Bitte in Safari nutzen und Aufnahme nur mit Einverständnis der Gesprächspartner.</p>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = { get: k => { try { return localStorage.getItem(k) } catch { return null } }, set: (k, v) => { try { localStorage.setItem(k, v) } catch {} } };
+$('key').value = store.get('key') || '';
+$('model').value = store.get('model') || 'anthropic/claude-haiku-4.5';
+$('lang').value = store.get('lang') || 'de-DE';
+$('web').checked = store.get('web') !== '0';
+if (!$('key').value) $('settings').open = true;
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec, running = false, buffer = '', context = '', timer = null, wake = null;
+
+const SYSTEM = `Du bist ein Live-Faktenchecker, der ein laufendes Gespräch mitliest (Spracherkennungstext, kann Fehler enthalten).
+Prüfe nur eindeutig überprüfbare Tatsachenbehauptungen (Zahlen, Daten, Namen, Ereignisse, wissenschaftliche Fakten). Ignoriere Meinungen, Ironie, Prognosen und offensichtliche Erkennungsfehler.
+Nutze bei Unsicherheit die Websuche. Antworte AUSSCHLIESSLICH mit JSON:
+{"hinweise":[{"aussage":"...","urteil":"falsch|unsicher","korrektur":"kurz, max. 25 Wörter"}]}
+Wenn nichts zu beanstanden ist: {"hinweise":[]}. Keine weiteren Texte.`;
+
+async function check(text) {
+  const key = $('key').value.trim();
+  if (!key) { $('settings').open = true; return; }
+  $('status').textContent = 'Prüfe …';
+  try {
+    let model = $('model').value.trim();
+    if ($('web').checked && !model.endsWith(':online')) model += ':online';
+    const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': 'Bearer ' + key,
+        'X-Title': 'Live-Faktencheck'
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 800,
+        messages: [
+          { role: 'system', content: SYSTEM },
+          { role: 'user', content: `Bisheriger Kontext:\n${context.slice(-600)}\n\nNEUER Abschnitt:\n${text}` }
+        ]
+      })
+    });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error.message || 'API-Fehler');
+    const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+    const m = txt.match(/\{[\s\S]*\}/);
+    const hints = m ? (JSON.parse(m[0]).hinweise || []) : [];
+    hints.forEach(show);
+    if (hints.length && navigator.vibrate) navigator.vibrate(200);
+  } catch (e) {
+    $('status').textContent = 'Fehler: ' + e.message;
+    return;
+  }
+  $('status').textContent = running ? 'Höre zu …' : 'Gestoppt';
+}
+
+function show(h) {
+  const d = document.createElement('div');
+  d.className = 'card ' + (h.urteil === 'falsch' ? 'falsch' : 'unsicher');
+  const b = document.createElement('b');
+  b.textContent = (h.urteil === 'falsch' ? '❌ ' : '⚠️ ') + h.aussage;
+  const p = document.createElement('div');
+  p.textContent = h.korrektur;
+  d.append(b, p);
+  $('out').prepend(d);
+}
+
+function flush() {
+  const t = buffer.trim();
+  buffer = '';
+  if (t.split(/\s+/).length < 4) return;
+  check(t);
+  context += ' ' + t;
+}
+
+function start() {
+  if (!SR) { $('status').textContent = 'Spracherkennung wird hier nicht unterstützt (bitte Safari nutzen).'; return; }
+  store.set('key', $('key').value.trim());
+  store.set('model', $('model').value.trim());
+  store.set('lang', $('lang').value);
+  store.set('web', $('web').checked ? '1' : '0');
+  rec = new SR();
+  rec.lang = $('lang').value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const res = e.results[i];
+      if (res.isFinal) buffer += ' ' + res[0].transcript; else interim += res[0].transcript;
+    }
+    $('live').textContent = (buffer + ' ' + interim).trim();
+    clearTimeout(timer);
+    timer = setTimeout(flush, 2500);
+  };
+  rec.onend = () => { if (running) { try { rec.start(); } catch {} } };
+  rec.onerror = e => { if (e.error === 'not-allowed') { running = false; $('status').textContent = 'Mikrofon-Zugriff verweigert'; setBtn(); } };
+  running = true;
+  rec.start();
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(() => {});
+  $('status').textContent = 'Höre zu …';
+  setBtn();
+}
+
+function stop() {
+  running = false;
+  try { rec.stop(); } catch {}
+  flush();
+  if (wake) { wake.release(); wake = null; }
+  $('status').textContent = 'Gestoppt';
+  setBtn();
+}
+
+function setBtn() {
+  $('btn').textContent = running ? '■ Stoppen' : '▶ Mithören starten';
+  $('btn').className = running ? 'stop' : '';
+}
+$('btn').onclick = () => running ? stop() : start();
+</script>
+</body>
+</html>
